@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""q-hub — owner of the queue database.
+
+On a hub server it runs as `q-hub <data-dir>`: reads one JSON request {ws, op, args} from stdin,
+runs one of the named operations on <data-dir>/<ws>.db and prints {ok, result|error}.
+It accepts no SQL and no shell commands, so it can be an SSH forced command.
+`q` also imports this file and calls the same operations on a local database.
+Must run on Python 3.8.
+"""
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+
+TIMEZONE = "America/Sao_Paulo"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent        TEXT NOT NULL,
+  prompt       TEXT NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'pending'
+               CHECK (status IN ('pending','sent','answered','failed','validated','rejected','cancelled')),
+  response     TEXT,
+  notes        TEXT,
+  parent_id    INTEGER REFERENCES tasks(id),
+  created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  sent_at      TEXT,
+  answered_at  TEXT,
+  validated_at TEXT,
+  machine      TEXT,
+  git_state    TEXT,
+  origin_id    INTEGER
+);
+CREATE INDEX IF NOT EXISTS tasks_agent_status ON tasks(agent, status);
+"""
+ADDED = (("machine", "TEXT"), ("git_state", "TEXT"), ("origin_id", "INTEGER"))
+
+
+def connect(path):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    c = sqlite3.connect(path, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA busy_timeout=30000")
+    c.executescript(SCHEMA)
+    have = {r["name"] for r in c.execute("PRAGMA table_info(tasks)")}
+    for name, kind in ADDED:
+        if name not in have:
+            c.execute(f"ALTER TABLE tasks ADD COLUMN {name} {kind}")
+    c.commit()
+    return c
+
+
+def _rows(cur):
+    return [dict(r) for r in cur.fetchall()]
+
+
+def _write(c, sql, args):
+    cur = c.execute(sql, args)
+    c.commit()
+    return cur
+
+
+# ---------------------------------------------------------------- operations
+# `machine` is None on a local database: no filtering.
+
+def add(c, agent, prompt, machine=None, parent_id=None):
+    return _write(c, "INSERT INTO tasks(agent, prompt, machine, parent_id) VALUES (?,?,?,?)",
+                  (agent, prompt, machine, parent_id)).lastrowid
+
+
+def get(c, tid):
+    r = c.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+    return dict(r) if r else None
+
+
+def by_origin(c, machine, origin_id):
+    r = c.execute("SELECT * FROM tasks WHERE machine=? AND origin_id=?", (machine, origin_id)).fetchone()
+    return dict(r) if r else None
+
+
+def many(c, ids):
+    return _rows(c.execute(f"SELECT * FROM tasks WHERE id IN ({','.join('?' * len(ids))})", ids))
+
+
+def list_tasks(c, everything=False, status=None, machine=None):
+    where, args = [], []
+    if status:
+        where.append("status=?")
+        args.append(status)
+    elif not everything:
+        where.append("status NOT IN ('validated','cancelled')")
+    if machine:
+        where.append("machine=?")
+        args.append(machine)
+    sql = "SELECT * FROM tasks" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id"
+    return _rows(c.execute(sql, args))
+
+
+def queue_state(c, machine=None):
+    """What `tick` needs, in one round trip: pending tasks and busy agents of this machine."""
+    return {"pending": list_tasks(c, status="pending", machine=machine),
+            "busy": [r["agent"] for r in list_tasks(c, status="sent", machine=machine)]}
+
+
+def others(c, agent, machine):
+    """Tasks of other machines on the same agent: open, or answered in the last 24 h."""
+    return _rows(c.execute(
+        "SELECT * FROM tasks WHERE agent=? AND machine IS NOT NULL AND machine<>? AND (status IN ('pending','sent')"
+        " OR (status IN ('answered','failed') AND answered_at >= datetime('now','localtime','-1 day')))"
+        " ORDER BY id", (agent, machine)))
+
+
+def claim(c, tid):
+    """Mark as sent only if still pending and the agent of that machine is free. Atomic."""
+    return _write(c, "UPDATE tasks SET status='sent', sent_at=datetime('now','localtime')"
+                     " WHERE id=? AND status='pending' AND NOT EXISTS (SELECT 1 FROM tasks o WHERE o.status='sent'"
+                     " AND o.agent=tasks.agent AND o.machine IS tasks.machine)", (tid,)).rowcount == 1
+
+
+def unclaim(c, tid):
+    _write(c, "UPDATE tasks SET status='pending', sent_at=NULL WHERE id=? AND status='sent'", (tid,))
+
+
+def answer(c, tid, text, status, git_state=None):
+    return _write(c, "UPDATE tasks SET status=?, response=?, git_state=?, answered_at=datetime('now','localtime')"
+                     " WHERE id=? AND status IN ('pending','sent','answered','failed')",
+                  (status, text, git_state, tid)).rowcount == 1
+
+
+def close(c, tid, status, note=None):
+    _write(c, "UPDATE tasks SET status=?, notes=COALESCE(?, notes), validated_at=datetime('now','localtime')"
+              " WHERE id=?", (status, note, tid))
+
+
+OPS = {f.__name__: f for f in (add, get, by_origin, many, list_tasks, queue_state, others,
+                               claim, unclaim, answer, close)}
+
+
+def main():
+    os.environ["TZ"] = TIMEZONE  # SQLite 'localtime' must not follow the server's zone
+    time.tzset()
+    os.umask(0o077)
+    try:
+        req = json.load(sys.stdin)
+        ws, op = req["ws"], req["op"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", ws):
+            raise ValueError("invalid workspace")
+        if op not in OPS:
+            raise ValueError(f"unknown operation: {op}")
+        out = {"ok": True, "result": OPS[op](connect(os.path.join(sys.argv[1], ws + ".db")), **req.get("args", {}))}
+    except Exception as e:  # noqa: BLE001 - everything goes back to the client
+        out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()

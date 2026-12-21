@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""q-import <hub.db> <machine> <old-queue.db> [--keep-ids]
+
+Copies the tasks of a machine's local queue into the hub database. Run it on the hub, on copies of the
+old databases, which are only read. Running it again does not duplicate tasks.
+--keep-ids keeps the task numbers (use it for the first machine, into an empty database).
+"""
+import importlib.machinery
+import importlib.util
+import os
+import sqlite3
+import sys
+
+_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "q-hub")
+_loader = importlib.machinery.SourceFileLoader("qhub", _path)
+hub = importlib.util.module_from_spec(importlib.util.spec_from_loader("qhub", _loader))
+_loader.exec_module(hub)
+
+COLS = ("agent", "prompt", "status", "response", "notes", "created_at", "sent_at", "answered_at", "validated_at")
+
+
+def main():
+    keep = "--keep-ids" in sys.argv
+    args = [a for a in sys.argv[1:] if a != "--keep-ids"]
+    if len(args) != 3 or not os.path.isfile(args[2]):
+        sys.exit(__doc__)
+    dest, machine, source = args
+    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    src.row_factory = sqlite3.Row
+    rows = src.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+    if any(r["status"] in ("pending", "sent") for r in rows):
+        sys.exit("q-import: the source still has pending or sent tasks; finish or cancel them first")
+    os.umask(0o077)
+    c = hub.connect(dest)
+    new_ids, added = {}, 0
+    with c:  # all or nothing
+        for r in rows:
+            found = hub.by_origin(c, machine, r["id"])
+            if found:
+                new_ids[r["id"]] = found["id"]
+                continue
+            values = [r[k] for k in COLS] + [new_ids.get(r["parent_id"]), machine, r["id"]]
+            names = list(COLS) + ["parent_id", "machine", "origin_id"]
+            if keep:
+                if hub.get(c, r["id"]):
+                    sys.exit(f"q-import: task #{r['id']} already exists in the hub; run without --keep-ids")
+                names.append("id")
+                values.append(r["id"])
+            sql = f"INSERT INTO tasks({','.join(names)}) VALUES ({','.join('?' * len(names))})"
+            new_ids[r["id"]] = c.execute(sql, values).lastrowid
+            added += 1
+    print(f"{added} task(s) imported from {machine}, {len(rows) - added} already there")
+
+
+if __name__ == "__main__":
+    main()

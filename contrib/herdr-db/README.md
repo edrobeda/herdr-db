@@ -215,6 +215,32 @@ q fail <id> <<'END_Q' ... END_Q
 - **Database:** `Q_DB` selects the database (the shim sets it). Without it, the default is
   `~/.local/share/herdr-db/queue.db`.
 
+## Shared queue across machines (hub)
+
+Optional. Several computers can share one queue kept on a server; without configuration `q` stays local.
+
+On each machine, `~/.config/herdr-db/hub` (the workspace name comes from the root folder):
+
+```
+MACHINE=laptop
+HUB=qhub
+```
+
+`HUB` is an SSH destination. On the server, copy `bin/q-hub` to the `PATH`, create an unprivileged user and
+restrict each machine's key in its `authorized_keys`:
+
+```
+command="q-hub /home/qhub/queues",restrict ssh-ed25519 AAAA... laptop
+```
+
+- Each machine dispatches only its own tasks; `q add` warns when another one is busy with the same agent.
+- `q list` shows the machine of each task (`--mine` filters); answers record the branch and commit.
+- Code does not travel through the queue: commit and push before fixing it from another machine.
+- Migrate old queues on the server: `q-import <hub.db> <machine> <old.db> [--keep-ids]`, then `q show <machine>:<old-id>`.
+- Back up daily: `sqlite3 queues/<workspace>.db ".backup backup.db"`.
+
+Tests: `python3 -m unittest discover -s contrib/herdr-db/tests`.
+
 ## Lessons learned (worth reading before customizing)
 
 - **OpenCode `.md` agent permissions beat everything.** If the primary agent (`OPENCODE_AGENT`) declares `permission`
