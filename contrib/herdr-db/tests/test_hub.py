@@ -94,6 +94,22 @@ class Hub(Base):
 
         self.assertEqual([claim(), claim()], [True, False])
 
+    def test_list_is_light_but_dispatch_gets_full_prompt(self):
+        a, _ = self.two()
+        a.agents({"api": "working"})
+        long = "word " * 500
+        a.q("add", "api", long)
+
+        def call(op, **args):
+            p = subprocess.run(["python3", str(BIN / "q-hub"), str(self.hub)], capture_output=True, text=True,
+                               input=json.dumps({"ws": "demo", "op": op, "args": args}), check=True)
+            return json.loads(p.stdout)["result"]
+
+        row = call("list_tasks", everything=True)[0]
+        self.assertNotIn("response", row)
+        self.assertLessEqual(len(row["prompt"]), 300)
+        self.assertEqual(call("queue_state", machine="g15")["pending"][0]["prompt"].strip(), long.strip())
+
     def test_hub_refuses_unknown_operation_and_workspace(self):
         for req in ({"ws": "demo", "op": "sql", "args": {}}, {"ws": "../x", "op": "list_tasks", "args": {}}):
             p = subprocess.run(["python3", str(BIN / "q-hub"), str(self.hub)], input=json.dumps(req),

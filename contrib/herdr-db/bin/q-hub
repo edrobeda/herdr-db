@@ -87,6 +87,7 @@ def many(c, ids):
 
 
 def list_tasks(c, everything=False, status=None, machine=None):
+    """Summary rows only: a whole queue has megabytes of text and this goes over the network."""
     where, args = [], []
     if status:
         where.append("status=?")
@@ -96,13 +97,14 @@ def list_tasks(c, everything=False, status=None, machine=None):
     if machine:
         where.append("machine=?")
         args.append(machine)
-    sql = "SELECT * FROM tasks" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id"
+    sql = "SELECT id, agent, status, created_at, machine, substr(prompt, 1, 300) AS prompt FROM tasks" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id"
     return _rows(c.execute(sql, args))
 
 
 def queue_state(c, machine=None):
     """What `tick` needs, in one round trip: pending tasks and busy agents of this machine."""
-    return {"pending": list_tasks(c, status="pending", machine=machine),
+    mine, args = (" AND machine=?", (machine,)) if machine else ("", ())
+    return {"pending": _rows(c.execute(f"SELECT * FROM tasks WHERE status='pending'{mine} ORDER BY id", args)),
             "busy": [r["agent"] for r in list_tasks(c, status="sent", machine=machine)]}
 
 
